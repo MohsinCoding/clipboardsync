@@ -1,6 +1,6 @@
 [package]
 name = "clipboardsync"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Back-tap your iPhone to put its clipboard on your Windows PC."
 publish = false

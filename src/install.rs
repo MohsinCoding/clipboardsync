@@ -1,14 +1,17 @@
 //! "Installing" is just copying the exe to %LOCALAPPDATA%\ClipboardSync, so it keeps working
 //! (and starting with Windows) even if the downloaded file is moved or deleted from Downloads.
-//! Running a newer download replaces the installed copy. `--portable` skips all of this.
+//! Opening a download while an older version is installed replaces it: the running copy is
+//! closed (forced if it doesn't respond), its exe overwritten and any update leftovers removed.
+//! Settings and the phone pairing in %APPDATA% are kept, so the phone doesn't need setting up
+//! again. `--portable` skips all of this.
 
 use crate::startup;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, MB_ICONWARNING, MB_OK};
 
 pub const PORTABLE_ARG: &str = "--portable";
 
@@ -42,18 +45,32 @@ pub fn relocate(tray_class: PCWSTR) -> Option<()> {
         return None;
     }
     stop_running_copy(tray_class);
-    std::fs::create_dir_all(target.parent()?).ok()?;
     // The old copy may take a moment to release its file after exiting.
-    let copied = (0..20).any(|_| {
-        let ok = std::fs::copy(&current, &target).is_ok();
-        if !ok {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        ok
-    });
+    let copied = std::fs::create_dir_all(target.parent()?).is_ok()
+        && (0..20).any(|_| {
+            let ok = std::fs::copy(&current, &target).is_ok();
+            if !ok {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            ok
+        });
     if !copied {
+        // Still running the old version? Say so, rather than quietly leaving it in place (this
+        // copy would only hand over to it). Otherwise run from here: it works, just uninstalled.
+        if unsafe { FindWindowW(tray_class, PCWSTR::null()) }.is_ok() {
+            unsafe {
+                MessageBoxW(
+                    None,
+                    w!("ClipboardSync couldn't replace the version that's already installed.\n\nRight-click the ClipboardSync icon in the tray, click Quit, then open this file again."),
+                    w!("ClipboardSync"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return Some(());
+        }
         return None;
     }
+    crate::update::cleanup();
 
     // Start with Windows by default, unless you've turned it off in the tray menu before.
     if !startup::opted_out() {
@@ -64,16 +81,20 @@ pub fn relocate(tray_class: PCWSTR) -> Option<()> {
     Some(())
 }
 
-/// Asks a running ClipboardSync to quit and waits (briefly) for it to exit.
+/// Asks a running ClipboardSync (any version) to quit, and ends it if it hasn't within 3 s.
 fn stop_running_copy(tray_class: PCWSTR) {
     unsafe {
         let Ok(window) = FindWindowW(tray_class, PCWSTR::null()) else { return };
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut pid));
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
+        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE, false, pid))
+            .ok();
         let _ = PostMessageW(Some(window), WM_QUIT_FOR_UPDATE, WPARAM(0), LPARAM(0));
         if let Some(process) = process {
-            WaitForSingleObject(process, 3000);
+            if WaitForSingleObject(process, 3000) != WAIT_OBJECT_0 && TerminateProcess(process, 1).is_ok() {
+                WaitForSingleObject(process, 2000);
+            }
             let _ = CloseHandle(process);
         }
     }
